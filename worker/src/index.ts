@@ -24,11 +24,18 @@ type Env = {
   FILES: R2Bucket;
   DB?: D1Database;
   APP_ORIGIN: string;
+  APP_PUBLIC_URL?: string;
   ADMIN_EMAILS: string;
   ADMIN_OWNER_USERNAME?: string;
   ADMIN_OWNER_EMAIL?: string;
   ADMIN_OWNER_PASSWORD?: string;
   WHATSAPP_NUMBER: string;
+  INFINITEPAY_HANDLE?: string;
+  INFINITEPAY_API_KEY?: string;
+  INFINITEPAY_API_BASE_URL?: string;
+  MAKER_PRICE_SMALL_CENTS?: string;
+  MAKER_PRICE_MEDIUM_CENTS?: string;
+  MAKER_PRICE_LARGE_CENTS?: string;
 };
 
 type AdminIdentity = {
@@ -90,8 +97,21 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     return json({ ok: true, storage: env.DB ? "d1" : "disabled" }, 200, env);
   }
 
+      if (request.method === "GET" && url.pathname === "/api/checkout/config") {
+        return getCheckoutConfig(env);
+      }
+
       if (request.method === "POST" && url.pathname === "/api/orders") {
         return createOrder(request, env);
+      }
+
+      if (request.method === "POST" && url.pathname === "/api/webhooks/infinitepay") {
+        return handleInfinitePayWebhook(request, env);
+      }
+
+      const verifyOrderPaymentMatch = url.pathname.match(/^\/api\/orders\/([^/]+)\/verify-payment$/);
+      if (request.method === "POST" && verifyOrderPaymentMatch) {
+        return verifyCustomerOrderPayment(request, env, verifyOrderPaymentMatch[1], url.searchParams.get("token"));
       }
 
       if (request.method === "POST" && url.pathname === "/api/admin/login") {
@@ -246,6 +266,13 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
         return updateOrderStatus(request, env, adminStatusMatch[1]);
       }
 
+      const adminVerifyPaymentMatch = url.pathname.match(/^\/api\/admin\/orders\/([^/]+)\/verify-payment$/);
+      if (request.method === "POST" && adminVerifyPaymentMatch) {
+        const admin = await requireAdmin(request, env);
+        if (admin instanceof Response) return admin;
+        return verifyAdminOrderPayment(request, env, adminVerifyPaymentMatch[1]);
+      }
+
       const adminOrderMatch = url.pathname.match(/^\/api\/admin\/orders\/([^/]+)$/);
       if (request.method === "DELETE" && adminOrderMatch) {
         const admin = await requireAdmin(request, env);
@@ -266,7 +293,29 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
 const orderStatuses = ["awaiting_payment", "received", "payment_confirmed", "in_production", "awaiting_approval", "finished"] as const;
 const orderTypes = ["familinha", "maker", "galeria", "outros"] as const;
 const automaticOrderSources = ["cart", "maker"] as const;
+const makerSizes = ["small", "medium", "large"] as const;
 const pendingOrderDurationMs = 1000 * 60 * 60 * 48;
+
+function getMakerPricesCents(env: Env) {
+  return {
+    small: parsePositiveInt(env.MAKER_PRICE_SMALL_CENTS, 9000),
+    medium: parsePositiveInt(env.MAKER_PRICE_MEDIUM_CENTS, 13000),
+    large: parsePositiveInt(env.MAKER_PRICE_LARGE_CENTS, 18000),
+  };
+}
+
+function getCheckoutConfig(env: Env) {
+  const prices = getMakerPricesCents(env);
+  return json({
+    provider: "infinitepay",
+    configured: Boolean(env.INFINITEPAY_HANDLE?.trim()),
+    makerPrices: {
+      small: { cents: prices.small, formatted: formatCentsToBrl(prices.small) },
+      medium: { cents: prices.medium, formatted: formatCentsToBrl(prices.medium) },
+      large: { cents: prices.large, formatted: formatCentsToBrl(prices.large) },
+    },
+  }, 200, env);
+}
 
 async function createOrder(request: Request, env: Env) {
   const db = requireDb(env);
@@ -275,17 +324,37 @@ async function createOrder(request: Request, env: Env) {
   const bodySizeError = rejectOversizedJson(request, env);
   if (bodySizeError) return bodySizeError;
 
+  const handle = normalizeInfinitePayHandle(env.INFINITEPAY_HANDLE);
+  if (!handle) {
+    return json({
+      error: "Pagamento via InfinitePay ainda não configurado no servidor. Defina INFINITEPAY_HANDLE.",
+    }, 503, env);
+  }
+
   const body = await readJson(request);
-  const customerName = requireBoundedString(body.customerName, "customerName", 2, 80);
-  const phone = normalizeRequiredPhone(body.phone);
+  const rawCustomerName = optionalBoundedString(body.customerName, "customerName", 80);
+  const rawPhone = optionalString(body.phone) ? normalizeRequiredPhone(body.phone) : null;
   const email = optionalEmail(body.email);
   const notes = optionalBoundedString(body.notes, "notes", 600);
   const colors = optionalBoundedString(body.colors, "colors", 80);
   const size = optionalBoundedString(body.size, "size", 80);
+  const rawMakerSize = typeof body.makerSize === "string" && makerSizes.includes(body.makerSize as (typeof makerSizes)[number])
+    ? (body.makerSize as (typeof makerSizes)[number])
+    : null;
   const items = normalizeOrderItems(body.items, body);
   const product = summarizeOrderItems(items);
   const orderType = requireEnum(body.orderType ?? inferOrderType(items), "orderType", orderTypes);
   const source = requireEnum(body.source ?? "cart", "source", automaticOrderSources);
+
+  const resolvedItems = await resolveOrderItemsWithPrices(db, env, items, { orderType, source, makerSize: rawMakerSize, size });
+  const totalCents = resolvedItems.reduce((sum, item) => sum + item.unitPriceCents * item.quantity, 0);
+
+  if (totalCents <= 0) {
+    return json({
+      error: "Não foi possível calcular o valor do pedido para pagamento. Verifique os itens selecionados.",
+    }, 400, env);
+  }
+
   const nowDate = new Date();
   const now = nowDate.toISOString();
   const expiresAt = new Date(nowDate.getTime() + pendingOrderDurationMs).toISOString();
@@ -294,15 +363,30 @@ async function createOrder(request: Request, env: Env) {
   const code = orderCode();
   const token = randomToken();
 
+  const customerName = rawCustomerName ?? "Cliente InfinitePay";
+  const phone = rawPhone ?? `pendente-${code}`;
+
   const ipLimit = await checkRateLimit(env, "order_ip", clientFingerprint(request), 8, hourMs);
   if (ipLimit) return ipLimit;
 
-  const phoneLimit = await checkRateLimit(env, "order_phone", phone, 5, dayMs);
-  if (phoneLimit) return phoneLimit;
+  if (rawPhone) {
+    const phoneLimit = await checkRateLimit(env, "order_phone", rawPhone, 5, dayMs);
+    if (phoneLimit) return phoneLimit;
+  }
 
-  const existingCustomer = await db.prepare("SELECT id FROM customers WHERE phone = ? LIMIT 1")
-    .bind(phone)
-    .first<{ id: string }>();
+  const checkoutResult = await createInfinitePayCheckoutLink(env, request, {
+    handle,
+    orderNsu: code,
+    token,
+    customerName: rawCustomerName,
+    phone: rawPhone,
+    email,
+    items: resolvedItems,
+  });
+
+  const existingCustomer = rawPhone
+    ? await db.prepare("SELECT id FROM customers WHERE phone = ? LIMIT 1").bind(rawPhone).first<{ id: string }>()
+    : null;
 
   const finalCustomerId = existingCustomer?.id ?? customerId;
 
@@ -317,20 +401,42 @@ async function createOrder(request: Request, env: Env) {
   }
 
   await db.prepare(
-    `INSERT INTO orders (id, code, customer_id, token, product, size, colors, notes, status, order_type, source, expires_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO orders
+      (id, code, customer_id, token, product, size, colors, notes, status, order_type, source, expires_at,
+       payment_provider, payment_status, total_cents, infinitepay_order_nsu, checkout_url, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
-    .bind(orderId, code, finalCustomerId, token, product, size, colors, notes, "awaiting_payment", orderType, source, expiresAt, now, now)
+    .bind(
+      orderId,
+      code,
+      finalCustomerId,
+      token,
+      product,
+      size,
+      colors,
+      notes,
+      "awaiting_payment",
+      orderType,
+      source,
+      expiresAt,
+      "infinitepay",
+      "pending",
+      totalCents,
+      code,
+      checkoutResult.url,
+      now,
+      now,
+    )
     .run();
 
   await db.prepare(
     "INSERT INTO status_events (id, order_id, status, note, created_at) VALUES (?, ?, ?, ?, ?)",
   )
-    .bind(crypto.randomUUID(), orderId, "awaiting_payment", "Pedido criado pelo site, aguardando pagamento", now)
+    .bind(crypto.randomUUID(), orderId, "awaiting_payment", "Checkout InfinitePay gerado pelo site, aguardando pagamento", now)
     .run();
 
-  for (let index = 0; index < items.length; index += 1) {
-    const item = items[index];
+  for (let index = 0; index < resolvedItems.length; index += 1) {
+    const item = resolvedItems[index];
     await db.prepare(
       `INSERT INTO order_items
         (id, order_id, product_id, title, category, order_type, price, dimensions, quantity, notes, image_url, sort_order, created_at)
@@ -365,7 +471,7 @@ async function createOrder(request: Request, env: Env) {
     size,
     colors,
     notes,
-    items,
+    items: resolvedItems,
     expiresAt,
   });
 
@@ -374,6 +480,9 @@ async function createOrder(request: Request, env: Env) {
     token,
     statusUrl: `/pedido/${code}?token=${token}`,
     uploadUrl: `/api/orders/${code}/files/original?token=${token}`,
+    checkoutUrl: checkoutResult.url,
+    totalCents,
+    paymentStatus: "pending",
     whatsappUrl,
     storage: "d1",
   }, 201, env);
@@ -386,7 +495,11 @@ async function getOrder(code: string, token: string | null, env: Env) {
 
   const order = await db.prepare(
     `SELECT orders.id, orders.code, orders.token, orders.product, orders.size, orders.colors,
-            orders.notes, orders.status, orders.order_type, orders.source, orders.expires_at, orders.created_at, orders.updated_at,
+            orders.notes, orders.status, orders.order_type, orders.source, orders.expires_at,
+            orders.payment_provider, orders.payment_status, orders.total_cents, orders.paid_amount_cents,
+            orders.installments, orders.capture_method, orders.infinitepay_order_nsu, orders.infinitepay_slug,
+            orders.infinitepay_transaction_nsu, orders.checkout_url, orders.receipt_url, orders.paid_at,
+            orders.created_at, orders.updated_at,
             customers.name AS customer_name, customers.phone AS customer_phone, customers.email AS customer_email
      FROM orders
      INNER JOIN customers ON customers.id = orders.customer_id
@@ -437,6 +550,15 @@ async function getOrder(code: string, token: string | null, env: Env) {
     orderType: order.order_type,
     source: order.source,
     expiresAt: order.expires_at,
+    paymentProvider: order.payment_provider,
+    paymentStatus: order.payment_status,
+    totalCents: order.total_cents,
+    paidAmountCents: order.paid_amount_cents,
+    installments: order.installments,
+    captureMethod: order.capture_method,
+    checkoutUrl: order.checkout_url,
+    receiptUrl: order.receipt_url,
+    paidAt: order.paid_at,
     customerName: order.customer_name,
     createdAt: order.created_at,
     updatedAt: order.updated_at,
@@ -451,7 +573,12 @@ async function listAdminOrders(env: Env) {
   if (db instanceof Response) return db;
 
   const { results } = await db.prepare(
-    `SELECT orders.id, orders.code, orders.product, orders.size, orders.colors, orders.notes, orders.status, orders.order_type, orders.source, orders.expires_at, orders.created_at, orders.updated_at,
+    `SELECT orders.id, orders.code, orders.product, orders.size, orders.colors, orders.notes, orders.status,
+            orders.order_type, orders.source, orders.expires_at,
+            orders.payment_provider, orders.payment_status, orders.total_cents, orders.paid_amount_cents,
+            orders.installments, orders.capture_method, orders.infinitepay_order_nsu, orders.infinitepay_slug,
+            orders.infinitepay_transaction_nsu, orders.checkout_url, orders.receipt_url, orders.paid_at,
+            orders.created_at, orders.updated_at,
             customers.name AS customer_name, customers.phone AS customer_phone, customers.email AS customer_email
      FROM orders
      INNER JOIN customers ON customers.id = orders.customer_id
@@ -499,9 +626,19 @@ async function updateOrderStatus(request: Request, env: Env, code: string) {
     return json({ error: "Order not found" }, 404, env);
   }
 
-  await db.prepare("UPDATE orders SET status = ?, updated_at = ? WHERE code = ?")
-    .bind(status, now, code)
-    .run();
+  if (status === "payment_confirmed") {
+    await db.prepare(
+      `UPDATE orders
+       SET status = ?, payment_status = 'paid', paid_at = COALESCE(paid_at, ?), expires_at = NULL, updated_at = ?
+       WHERE code = ?`,
+    )
+      .bind(status, now, now, code)
+      .run();
+  } else {
+    await db.prepare("UPDATE orders SET status = ?, updated_at = ? WHERE code = ?")
+      .bind(status, now, code)
+      .run();
+  }
 
   await db.prepare(
     "INSERT INTO status_events (id, order_id, status, note, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -510,6 +647,304 @@ async function updateOrderStatus(request: Request, env: Env, code: string) {
     .run();
 
   return json({ code, status }, 200, env);
+}
+
+async function handleInfinitePayWebhook(request: Request, env: Env) {
+  const db = requireDb(env);
+  if (db instanceof Response) return db;
+
+  const bodySizeError = rejectOversizedJson(request, env);
+  if (bodySizeError) return bodySizeError;
+
+  const body = await readJson(request);
+  const orderNsu = optionalString(body.order_nsu);
+  const transactionNsu = optionalString(body.transaction_nsu);
+  const slug = optionalString(body.invoice_slug) ?? optionalString(body.slug);
+  const receiptUrl = optionalString(body.receipt_url);
+
+  if (!orderNsu) {
+    return json({ error: "order_nsu is required" }, 400, env);
+  }
+
+  const order = await db.prepare(
+    `SELECT id, code, status, payment_status, infinitepay_order_nsu, infinitepay_slug, infinitepay_transaction_nsu, receipt_url
+     FROM orders
+     WHERE infinitepay_order_nsu = ? OR code = ?
+     LIMIT 1`,
+  )
+    .bind(orderNsu, orderNsu)
+    .first<OrderPaymentLookupRow>();
+
+  if (!order) {
+    return json({ ok: true, ignored: true, reason: "order_not_found" }, 200, env);
+  }
+
+  if (order.payment_status === "paid") {
+    return json({ ok: true, alreadyPaid: true }, 200, env);
+  }
+
+  const handle = normalizeInfinitePayHandle(env.INFINITEPAY_HANDLE);
+  if (!handle) {
+    return json({ error: "INFINITEPAY_HANDLE is not configured" }, 503, env);
+  }
+
+  // Persist webhook references before confirming via payment_check
+  if (slug || transactionNsu || receiptUrl) {
+    await db.prepare(
+      `UPDATE orders
+       SET infinitepay_slug = COALESCE(?, infinitepay_slug),
+           infinitepay_transaction_nsu = COALESCE(?, infinitepay_transaction_nsu),
+           receipt_url = COALESCE(?, receipt_url),
+           updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(slug, transactionNsu, receiptUrl, new Date().toISOString(), order.id)
+      .run();
+  }
+
+  // Official InfinitePay security rule: never trust webhook alone — verify with /payment_check
+  const check = await checkInfinitePayPayment(env, {
+    handle,
+    orderNsu: order.infinitepay_order_nsu ?? order.code,
+    transactionNsu: transactionNsu ?? order.infinitepay_transaction_nsu,
+    slug: slug ?? order.infinitepay_slug,
+  });
+
+  if (check.paid) {
+    const webhookCustomer = extractInfinitePayCustomer(body);
+    await markOrderAsPaid(db, order, {
+      slug: slug ?? order.infinitepay_slug,
+      transactionNsu: transactionNsu ?? order.infinitepay_transaction_nsu,
+      receiptUrl: receiptUrl ?? check.receiptUrl ?? order.receipt_url,
+      paidAmountCents: check.paidAmountCents ?? optionalPositiveInt(body.paid_amount) ?? optionalPositiveInt(body.amount),
+      installments: check.installments ?? optionalPositiveInt(body.installments),
+      captureMethod: check.captureMethod ?? optionalString(body.capture_method),
+      customer: {
+        name: check.customer.name ?? webhookCustomer.name,
+        email: check.customer.email ?? webhookCustomer.email,
+        phone: check.customer.phone ?? webhookCustomer.phone,
+      },
+      sourceLabel: "webhook InfinitePay",
+    });
+  }
+
+  return json({ ok: true, paid: check.paid }, 200, env);
+}
+
+async function verifyCustomerOrderPayment(request: Request, env: Env, code: string, queryToken: string | null) {
+  const db = requireDb(env);
+  if (db instanceof Response) return db;
+
+  const body = await readOptionalJson(request);
+  const token = queryToken ?? optionalString(body.token);
+  if (!token) return json({ error: "Token is required" }, 401, env);
+
+  const order = await db.prepare(
+    `SELECT id, code, token, status, payment_status, infinitepay_order_nsu, infinitepay_slug,
+            infinitepay_transaction_nsu, receipt_url, paid_amount_cents, installments, capture_method, paid_at
+     FROM orders
+     WHERE code = ?
+     LIMIT 1`,
+  )
+    .bind(code)
+    .first<OrderPaymentLookupRow & { token: string }>();
+
+  if (!order || order.token !== token) {
+    return json({ error: "Order not found" }, 404, env);
+  }
+
+  return runOrderPaymentVerification(db, env, order, {
+    transactionNsu: optionalString(body.transaction_nsu) ?? optionalString(body.transactionNsu),
+    slug: optionalString(body.slug) ?? optionalString(body.invoice_slug),
+    receiptUrl: optionalString(body.receipt_url) ?? optionalString(body.receiptUrl),
+    sourceLabel: "retorno do checkout InfinitePay",
+  });
+}
+
+async function verifyAdminOrderPayment(request: Request, env: Env, code: string) {
+  const db = requireDb(env);
+  if (db instanceof Response) return db;
+
+  const body = await readOptionalJson(request);
+  const order = await db.prepare(
+    `SELECT id, code, status, payment_status, infinitepay_order_nsu, infinitepay_slug,
+            infinitepay_transaction_nsu, receipt_url, paid_amount_cents, installments, capture_method, paid_at
+     FROM orders
+     WHERE code = ?
+     LIMIT 1`,
+  )
+    .bind(code)
+    .first<OrderPaymentLookupRow>();
+
+  if (!order) {
+    return json({ error: "Order not found" }, 404, env);
+  }
+
+  return runOrderPaymentVerification(db, env, order, {
+    transactionNsu: optionalString(body.transaction_nsu) ?? optionalString(body.transactionNsu),
+    slug: optionalString(body.slug) ?? optionalString(body.invoice_slug),
+    receiptUrl: optionalString(body.receipt_url) ?? optionalString(body.receiptUrl),
+    sourceLabel: "verificação manual no painel Admin",
+  });
+}
+
+async function runOrderPaymentVerification(
+  db: D1Database,
+  env: Env,
+  order: OrderPaymentLookupRow,
+  input: { transactionNsu: string | null; slug: string | null; receiptUrl: string | null; sourceLabel: string },
+) {
+  if (order.payment_status === "paid") {
+    return json({
+      code: order.code,
+      paid: true,
+      status: order.status,
+      paymentStatus: order.payment_status,
+      captureMethod: order.capture_method ?? null,
+      installments: order.installments ?? null,
+      paidAmountCents: order.paid_amount_cents ?? null,
+      receiptUrl: order.receipt_url ?? null,
+      paidAt: order.paid_at ?? null,
+    }, 200, env);
+  }
+
+  const handle = normalizeInfinitePayHandle(env.INFINITEPAY_HANDLE);
+  if (!handle) {
+    return json({ error: "INFINITEPAY_HANDLE não configurado no servidor." }, 503, env);
+  }
+
+  const resolvedTransactionNsu = input.transactionNsu ?? order.infinitepay_transaction_nsu;
+  const resolvedSlug = input.slug ?? order.infinitepay_slug;
+  const resolvedReceiptUrl = input.receiptUrl ?? order.receipt_url;
+
+  if (input.slug || input.transactionNsu || input.receiptUrl) {
+    await db.prepare(
+      `UPDATE orders
+       SET infinitepay_slug = COALESCE(?, infinitepay_slug),
+           infinitepay_transaction_nsu = COALESCE(?, infinitepay_transaction_nsu),
+           receipt_url = COALESCE(?, receipt_url),
+           updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(input.slug, input.transactionNsu, input.receiptUrl, new Date().toISOString(), order.id)
+      .run();
+  }
+
+  const check = await checkInfinitePayPayment(env, {
+    handle,
+    orderNsu: order.infinitepay_order_nsu ?? order.code,
+    transactionNsu: resolvedTransactionNsu,
+    slug: resolvedSlug,
+  });
+
+  if (check.paid) {
+    const updated = await markOrderAsPaid(db, order, {
+      slug: resolvedSlug,
+      transactionNsu: resolvedTransactionNsu,
+      receiptUrl: resolvedReceiptUrl ?? check.receiptUrl,
+      paidAmountCents: check.paidAmountCents,
+      installments: check.installments,
+      captureMethod: check.captureMethod,
+      customer: check.customer,
+      sourceLabel: input.sourceLabel,
+    });
+
+    return json({
+      code: order.code,
+      paid: true,
+      status: updated.status,
+      paymentStatus: "paid",
+      captureMethod: updated.captureMethod,
+      installments: updated.installments,
+      paidAmountCents: updated.paidAmountCents,
+      receiptUrl: updated.receiptUrl,
+      paidAt: updated.paidAt,
+    }, 200, env);
+  }
+
+  return json({
+    code: order.code,
+    paid: false,
+    status: order.status,
+    paymentStatus: order.payment_status,
+    captureMethod: null,
+    installments: null,
+    paidAmountCents: null,
+    receiptUrl: resolvedReceiptUrl,
+    paidAt: null,
+  }, 200, env);
+}
+
+async function markOrderAsPaid(
+  db: D1Database,
+  order: OrderPaymentLookupRow,
+  details: {
+    slug: string | null;
+    transactionNsu: string | null;
+    receiptUrl: string | null;
+    paidAmountCents: number | null;
+    installments: number | null;
+    captureMethod: string | null;
+    customer?: { name: string | null; email: string | null; phone: string | null };
+    sourceLabel: string;
+  },
+) {
+  const now = new Date().toISOString();
+  const nextStatus =
+    order.status === "awaiting_payment" || order.status === "received"
+      ? "payment_confirmed"
+      : order.status;
+
+  await db.prepare(
+    `UPDATE orders
+     SET status = ?,
+         payment_status = 'paid',
+         paid_at = COALESCE(paid_at, ?),
+         expires_at = NULL,
+         infinitepay_slug = COALESCE(?, infinitepay_slug),
+         infinitepay_transaction_nsu = COALESCE(?, infinitepay_transaction_nsu),
+         receipt_url = COALESCE(?, receipt_url),
+         paid_amount_cents = COALESCE(?, paid_amount_cents),
+         installments = COALESCE(?, installments),
+         capture_method = COALESCE(?, capture_method),
+         updated_at = ?
+     WHERE id = ?`,
+  )
+    .bind(
+      nextStatus,
+      now,
+      details.slug,
+      details.transactionNsu,
+      details.receiptUrl,
+      details.paidAmountCents,
+      details.installments,
+      details.captureMethod,
+      now,
+      order.id,
+    )
+    .run();
+
+  if (details.customer && (details.customer.name || details.customer.email || details.customer.phone)) {
+    await syncOrderCustomerFromPayment(db, order.id, details.customer, now);
+  }
+
+  const methodText = formatCaptureMethodLabel(details.captureMethod, details.installments);
+  const note = `Pagamento confirmado via ${details.sourceLabel}${methodText ? ` (${methodText})` : ""}`;
+
+  await db.prepare(
+    "INSERT INTO status_events (id, order_id, status, note, created_at) VALUES (?, ?, ?, ?, ?)",
+  )
+    .bind(crypto.randomUUID(), order.id, nextStatus, note, now)
+    .run();
+
+  return {
+    status: nextStatus,
+    captureMethod: details.captureMethod,
+    installments: details.installments,
+    paidAmountCents: details.paidAmountCents,
+    receiptUrl: details.receiptUrl,
+    paidAt: now,
+  };
 }
 
 async function deleteAdminOrder(env: Env, code: string) {
@@ -1288,11 +1723,42 @@ type AdminOrderRow = {
   order_type: string;
   source: string;
   expires_at: string | null;
+  payment_provider: string | null;
+  payment_status: string | null;
+  total_cents: number | null;
+  paid_amount_cents: number | null;
+  installments: number | null;
+  capture_method: string | null;
+  infinitepay_order_nsu: string | null;
+  infinitepay_slug: string | null;
+  infinitepay_transaction_nsu: string | null;
+  checkout_url: string | null;
+  receipt_url: string | null;
+  paid_at: string | null;
   created_at: string;
   updated_at: string;
   customer_name: string;
   customer_phone: string;
   customer_email: string | null;
+};
+
+type OrderPaymentLookupRow = {
+  id: string;
+  code: string;
+  status: string;
+  payment_status: string | null;
+  infinitepay_order_nsu: string | null;
+  infinitepay_slug: string | null;
+  infinitepay_transaction_nsu: string | null;
+  receipt_url: string | null;
+  paid_amount_cents?: number | null;
+  installments?: number | null;
+  capture_method?: string | null;
+  paid_at?: string | null;
+};
+
+type ResolvedOrderItem = OrderItemInput & {
+  unitPriceCents: number;
 };
 
 type AdminOrderFileRow = {
@@ -1807,6 +2273,358 @@ function requireDb(env: Env) {
   return env.DB;
 }
 
+function normalizeInfinitePayHandle(value: string | undefined) {
+  if (!value) return "";
+  return value.trim().replace(/^\$/, "");
+}
+
+function getInfinitePayBaseUrl(env: Env) {
+  return (env.INFINITEPAY_API_BASE_URL || "https://api.checkout.infinitepay.io").replace(/\/+$/, "");
+}
+
+function getPublicBaseUrl(env: Env, request: Request) {
+  const configured = env.APP_PUBLIC_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, "");
+
+  const requestUrl = new URL(request.url);
+  return requestUrl.origin.replace(/\/+$/, "");
+}
+
+function parsePositiveInt(value: string | undefined, fallback: number) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function optionalPositiveInt(value: unknown) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function parsePriceToCents(value: string | null | undefined): number {
+  if (!value) return 0;
+  const cleaned = value.replace(/[^\d.,]/g, "").trim();
+  if (!cleaned) return 0;
+
+  let normalized = cleaned;
+  const lastComma = cleaned.lastIndexOf(",");
+  const lastDot = cleaned.lastIndexOf(".");
+
+  if (lastComma > lastDot) {
+    normalized = cleaned.replace(/\./g, "").replace(",", ".");
+  } else if (lastDot > lastComma) {
+    normalized = cleaned.replace(/,/g, "");
+  }
+
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  return Math.round(parsed * 100);
+}
+
+function formatCentsToBrl(cents: number) {
+  return new Intl.NumberFormat("pt-BR", {
+    style: "currency",
+    currency: "BRL",
+  }).format(cents / 100);
+}
+
+function formatInfinitePayPhone(digits: string) {
+  const onlyDigits = digits.replace(/\D/g, "");
+  if (onlyDigits.startsWith("55") && onlyDigits.length >= 12) {
+    return `+${onlyDigits}`;
+  }
+  return `+55${onlyDigits}`;
+}
+
+function formatCaptureMethodLabel(method: string | null, installments: number | null) {
+  if (!method) return "";
+  const lower = method.toLowerCase();
+  if (lower === "pix") return "Pix";
+  if (lower === "credit_card" || lower === "credit") {
+    return installments && installments > 1 ? `Cartão ${installments}x` : "Cartão à vista";
+  }
+  return method;
+}
+
+function inferMakerSizeFromLabel(sizeLabel: string | null): "small" | "medium" | "large" {
+  const normalized = (sizeLabel ?? "").toLowerCase();
+  if (normalized.includes("grande") || normalized.includes("alta")) return "large";
+  if (normalized.includes("médio") || normalized.includes("medio") || normalized.includes("a3")) return "medium";
+  return "small";
+}
+
+async function resolveOrderItemsWithPrices(
+  db: D1Database,
+  env: Env,
+  items: OrderItemInput[],
+  context: {
+    orderType: string;
+    source: string;
+    makerSize: "small" | "medium" | "large" | null;
+    size: string | null;
+  },
+): Promise<ResolvedOrderItem[]> {
+  const makerPrices = getMakerPricesCents(env);
+  const resolved: ResolvedOrderItem[] = [];
+
+  for (const item of items) {
+    let unitPriceCents = 0;
+
+    if (context.source === "maker" || context.orderType === "maker" || item.orderType === "maker") {
+      const chosenSize = context.makerSize ?? inferMakerSizeFromLabel(item.dimensions ?? context.size);
+      unitPriceCents = makerPrices[chosenSize];
+    } else if (item.productId) {
+      const galleryRow = await db
+        .prepare("SELECT price FROM gallery_products WHERE id = ? LIMIT 1")
+        .bind(item.productId)
+        .first<{ price: string }>();
+
+      if (galleryRow?.price) {
+        unitPriceCents = parsePriceToCents(galleryRow.price);
+      } else {
+        const otherRow = await db
+          .prepare("SELECT price FROM other_projects WHERE id = ? LIMIT 1")
+          .bind(item.productId)
+          .first<{ price: string }>();
+
+        if (otherRow?.price) {
+          unitPriceCents = parsePriceToCents(otherRow.price);
+        }
+      }
+    }
+
+    if (unitPriceCents <= 0) {
+      unitPriceCents = parsePriceToCents(item.price);
+    }
+
+    if (unitPriceCents <= 0) {
+      throw new HttpError(400, `O item "${item.title}" não possui um valor válido para pagamento.`);
+    }
+
+    resolved.push({
+      ...item,
+      price: formatCentsToBrl(unitPriceCents),
+      unitPriceCents,
+    });
+  }
+
+  return resolved;
+}
+
+async function createInfinitePayCheckoutLink(
+  env: Env,
+  request: Request,
+  input: {
+    handle: string;
+    orderNsu: string;
+    token: string;
+    customerName: string | null;
+    phone: string | null;
+    email: string | null;
+    items: ResolvedOrderItem[];
+  },
+): Promise<{ url: string }> {
+  const baseUrl = getInfinitePayBaseUrl(env);
+  const publicBaseUrl = getPublicBaseUrl(env, request);
+  const redirectUrl = `${publicBaseUrl}/pedido/${encodeURIComponent(input.orderNsu)}?token=${encodeURIComponent(input.token)}&checkout=return`;
+  const webhookUrl = `${publicBaseUrl}/api/webhooks/infinitepay`;
+
+  const customerPayload: Record<string, string> = {};
+  if (input.customerName) customerPayload.name = input.customerName;
+  if (input.email) customerPayload.email = input.email;
+  if (input.phone) customerPayload.phone_number = formatInfinitePayPhone(input.phone);
+
+  const payload: Record<string, unknown> = {
+    handle: input.handle,
+    order_nsu: input.orderNsu,
+    redirect_url: redirectUrl,
+    webhook_url: webhookUrl,
+    items: input.items.map((item) => ({
+      quantity: item.quantity,
+      price: item.unitPriceCents,
+      description: item.title.slice(0, 100),
+    })),
+    ...(Object.keys(customerPayload).length > 0 ? { customer: customerPayload } : {}),
+  };
+
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+  };
+  if (env.INFINITEPAY_API_KEY?.trim()) {
+    headers["x-api-key"] = env.INFINITEPAY_API_KEY.trim();
+  }
+
+  const response = await fetch(`${baseUrl}/links`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+
+  const responseText = await response.text();
+  let parsed: Record<string, unknown> = {};
+  try {
+    parsed = JSON.parse(responseText) as Record<string, unknown>;
+  } catch {
+    // non-JSON response
+  }
+
+  const checkoutUrl =
+    (typeof parsed.url === "string" && parsed.url) ||
+    (typeof parsed.checkout_url === "string" && parsed.checkout_url) ||
+    "";
+
+  if (!response.ok || !checkoutUrl) {
+    const apiMessage =
+      (typeof parsed.message === "string" && parsed.message) ||
+      (typeof parsed.error === "string" && parsed.error) ||
+      `InfinitePay retornou status ${response.status}`;
+    throw new HttpError(502, `Não foi possível gerar o link de pagamento na InfinitePay: ${apiMessage}`);
+  }
+
+  return { url: checkoutUrl };
+}
+
+async function checkInfinitePayPayment(
+  env: Env,
+  input: {
+    handle: string;
+    orderNsu: string;
+    transactionNsu: string | null;
+    slug: string | null;
+  },
+): Promise<{
+  paid: boolean;
+  paidAmountCents: number | null;
+  installments: number | null;
+  captureMethod: string | null;
+  receiptUrl: string | null;
+  customer: { name: string | null; email: string | null; phone: string | null };
+}> {
+  const baseUrl = getInfinitePayBaseUrl(env);
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+  };
+  if (env.INFINITEPAY_API_KEY?.trim()) {
+    headers["x-api-key"] = env.INFINITEPAY_API_KEY.trim();
+  }
+
+  const payload: Record<string, unknown> = {
+    handle: input.handle,
+    order_nsu: input.orderNsu,
+  };
+  if (input.transactionNsu) payload.transaction_nsu = input.transactionNsu;
+  if (input.slug) payload.slug = input.slug;
+
+  const response = await fetch(`${baseUrl}/payment_check`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    return {
+      paid: false,
+      paidAmountCents: null,
+      installments: null,
+      captureMethod: null,
+      receiptUrl: null,
+      customer: { name: null, email: null, phone: null },
+    };
+  }
+
+  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  const paid = data.paid === true;
+
+  return {
+    paid,
+    paidAmountCents: optionalPositiveInt(data.paid_amount) ?? optionalPositiveInt(data.amount),
+    installments: optionalPositiveInt(data.installments),
+    captureMethod: optionalString(data.capture_method),
+    receiptUrl: optionalString(data.receipt_url),
+    customer: extractInfinitePayCustomer(data),
+  };
+}
+
+function extractInfinitePayCustomer(data: Record<string, unknown>) {
+  const nested = isRecord(data.customer) ? data.customer : {};
+  const rawName = optionalString(nested.name) ?? optionalString(data.customer_name);
+  const rawEmail = optionalString(nested.email) ?? optionalString(data.customer_email);
+  const rawPhone =
+    optionalString(nested.phone_number) ??
+    optionalString(nested.phone) ??
+    optionalString(data.customer_phone) ??
+    optionalString(data.phone_number);
+  const phoneDigits = rawPhone ? rawPhone.replace(/\D/g, "") : "";
+
+  return {
+    name: rawName ? rawName.slice(0, 80) : null,
+    email: rawEmail ? rawEmail.toLowerCase().slice(0, 120) : null,
+    phone: phoneDigits.length >= 10 && phoneDigits.length <= 15 ? phoneDigits : null,
+  };
+}
+
+async function syncOrderCustomerFromPayment(
+  db: D1Database,
+  orderId: string,
+  customer: { name: string | null; email: string | null; phone: string | null },
+  now: string,
+) {
+  const orderRow = await db
+    .prepare("SELECT customer_id FROM orders WHERE id = ? LIMIT 1")
+    .bind(orderId)
+    .first<{ customer_id: string }>();
+  if (!orderRow) return;
+
+  const currentCustomerId = orderRow.customer_id;
+
+  if (customer.phone) {
+    const existingByPhone = await db
+      .prepare("SELECT id FROM customers WHERE phone = ? LIMIT 1")
+      .bind(customer.phone)
+      .first<{ id: string }>();
+
+    if (existingByPhone && existingByPhone.id !== currentCustomerId) {
+      await db
+        .prepare("UPDATE customers SET name = COALESCE(?, name), email = COALESCE(?, email), updated_at = ? WHERE id = ?")
+        .bind(customer.name, customer.email, now, existingByPhone.id)
+        .run();
+      await db
+        .prepare("UPDATE orders SET customer_id = ?, updated_at = ? WHERE id = ?")
+        .bind(existingByPhone.id, now, orderId)
+        .run();
+      return;
+    }
+
+    await db
+      .prepare(
+        `UPDATE customers
+         SET name = COALESCE(?, name),
+             email = COALESCE(?, email),
+             phone = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(customer.name, customer.email, customer.phone, now, currentCustomerId)
+      .run();
+    return;
+  }
+
+  await db
+    .prepare("UPDATE customers SET name = COALESCE(?, name), email = COALESCE(?, email), updated_at = ? WHERE id = ?")
+    .bind(customer.name, customer.email, now, currentCustomerId)
+    .run();
+}
+
+async function readOptionalJson(request: Request): Promise<Record<string, unknown>> {
+  const text = await request.text();
+  if (!text.trim()) return {};
+  try {
+    const parsed = JSON.parse(text);
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 function randomToken() {
   const bytes = new Uint8Array(24);
   crypto.getRandomValues(bytes);
@@ -1978,10 +2796,28 @@ async function deleteExpiredUnpaidOrders(env: Env) {
   const db = requireDb(env);
   if (db instanceof Response) return;
 
-  await db.prepare(
-    "DELETE FROM orders WHERE status = 'awaiting_payment' AND expires_at IS NOT NULL AND expires_at <= ?",
+  const now = new Date().toISOString();
+  const { results: expiredFiles } = await db.prepare(
+    `SELECT order_files.object_key
+     FROM order_files
+     INNER JOIN orders ON orders.id = order_files.order_id
+     WHERE orders.status = 'awaiting_payment'
+       AND COALESCE(orders.payment_status, 'pending') != 'paid'
+       AND orders.expires_at IS NOT NULL
+       AND orders.expires_at <= ?`,
   )
-    .bind(new Date().toISOString())
+    .bind(now)
+    .all<{ object_key: string }>();
+
+  const objectKeys = expiredFiles.map((file) => file.object_key).filter(Boolean);
+  if (objectKeys.length > 0) {
+    await env.FILES.delete(objectKeys).catch(() => undefined);
+  }
+
+  await db.prepare(
+    "DELETE FROM orders WHERE status = 'awaiting_payment' AND COALESCE(payment_status, 'pending') != 'paid' AND expires_at IS NOT NULL AND expires_at <= ?",
+  )
+    .bind(now)
     .run();
 }
 

@@ -15,6 +15,7 @@ import {
   Sparkles,
   TrendingUp,
 } from "lucide-react";
+import { toast } from "sonner";
 import { AdminMetricCard } from "@/components/admin/AdminMetricCard";
 import { AdminOrderDrawer } from "@/components/admin/AdminOrderDrawer";
 import { AdminStatusBadge } from "@/components/admin/AdminStatusBadge";
@@ -25,6 +26,7 @@ import {
   listAdminOrders,
   listAdminOtherProjects,
   updateAdminOrderStatus,
+  verifyAdminOrderPayment,
   type AdminOrderRow,
   type AdminOrderStatus,
 } from "@/lib/admin-api";
@@ -93,6 +95,37 @@ const Admin = () => {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["admin-orders"] });
       setSelectedOrder(null);
+    },
+  });
+
+  const verifyPayment = useMutation({
+    mutationFn: verifyAdminOrderPayment,
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({ queryKey: ["admin-orders"] });
+      if (result.paid) {
+        toast.success(`Pagamento do pedido ${result.code} confirmado pela InfinitePay!`);
+      } else {
+        toast.info(`Pedido ${result.code} ainda consta como pendente na InfinitePay.`);
+      }
+      if (selectedOrder && selectedOrder.code === result.code) {
+        setSelectedOrder((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: result.status,
+                payment_status: result.paymentStatus,
+                capture_method: result.captureMethod,
+                installments: result.installments,
+                paid_amount_cents: result.paidAmountCents,
+                receipt_url: result.receiptUrl,
+                paid_at: result.paidAt,
+              }
+            : null,
+        );
+      }
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : "Erro ao consultar pagamento na InfinitePay.");
     },
   });
 
@@ -459,8 +492,10 @@ const Admin = () => {
           onClose={() => setSelectedOrder(null)}
           onStatusChange={(code, nextStatus) => updateStatus.mutate({ code, nextStatus })}
           onDeleteOrder={(code) => deleteOrder.mutate(code)}
+          onVerifyPayment={(code) => verifyPayment.mutate(code)}
           isUpdatingStatus={updateStatus.isPending}
           isDeletingOrder={deleteOrder.isPending}
+          isVerifyingPayment={verifyPayment.isPending}
         />
       </div>
     </section>

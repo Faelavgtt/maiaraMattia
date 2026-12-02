@@ -2,15 +2,16 @@ import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  CheckCircle2,
   Clock3,
-  FileCheck,
+  CreditCard,
   FolderKanban,
   Kanban,
   Layers,
   List,
   RefreshCw,
-  Sparkles,
 } from "lucide-react";
+import { toast } from "sonner";
 import { AdminMetricCard } from "@/components/admin/AdminMetricCard";
 import { AdminHelpTooltip } from "@/components/admin/AdminHelpTooltip";
 import { AdminOrderDrawer } from "@/components/admin/AdminOrderDrawer";
@@ -21,13 +22,16 @@ import {
   deleteAdminOrder,
   listAdminOrders,
   updateAdminOrderStatus,
+  verifyAdminOrderPayment,
   type AdminOrderRow,
   type AdminOrderSource,
   type AdminOrderStatus,
   type AdminOrderType,
 } from "@/lib/admin-api";
+import { formatCentsToBrl } from "@/lib/price";
 
 type ViewMode = "list" | "kanban";
+type PaymentFilter = "all" | "paid" | "pending";
 
 const statusTabOptions: { value: AdminOrderStatus | "all"; label: string }[] = [
   { value: "all", label: "Todos" },
@@ -49,6 +53,7 @@ const AdminOrders = () => {
       : "all";
 
   const [viewMode, setViewMode] = useState<ViewMode>("list");
+  const [paymentFilter, setPaymentFilter] = useState<PaymentFilter>("all");
   const [selectedOrder, setSelectedOrder] = useState<AdminOrderRow | null>(null);
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState<AdminOrderStatus | "all">(initialStatus);
@@ -108,6 +113,40 @@ const AdminOrders = () => {
     },
   });
 
+  const verifyPayment = useMutation({
+    mutationFn: verifyAdminOrderPayment,
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({ queryKey: ["admin-orders"] });
+      if (result.paid) {
+        toast.success(`Pagamento do pedido ${result.code} confirmado pela InfinitePay!`);
+      } else {
+        toast.info(`Pedido ${result.code} ainda consta como pendente na InfinitePay.`);
+      }
+      if (selectedOrder && selectedOrder.code === result.code) {
+        setSelectedOrder((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: result.status,
+                payment_status: result.paymentStatus,
+                capture_method: result.captureMethod,
+                installments: result.installments,
+                paid_amount_cents: result.paidAmountCents,
+                receipt_url: result.receiptUrl,
+                paid_at: result.paidAt,
+              }
+            : null,
+        );
+      }
+    },
+    onError: (error) => {
+      toast.error(error instanceof Error ? error.message : "Erro ao consultar pagamento na InfinitePay.");
+    },
+  });
+
+  const isOrderPaid = (order: AdminOrderRow) =>
+    order.payment_status === "paid" || (order.status !== "awaiting_payment" && order.status !== "received");
+
   // Calculate dynamic tab counts
   const tabCounts = useMemo(() => {
     const counts: Record<string, number> = {
@@ -129,17 +168,22 @@ const AdminOrders = () => {
   }, [orders]);
 
   const orderStats = useMemo(() => {
-    const awaitingPayment = orders.filter((order) => order.status === "awaiting_payment").length;
+    const paidOrders = orders.filter(isOrderPaid);
+    const awaitingPayment = orders.filter((order) => !isOrderPaid(order)).length;
     const inProgress = orders.filter((order) =>
       ["payment_confirmed", "in_production", "awaiting_approval"].includes(order.status),
     ).length;
-    const withFiles = orders.filter((order) => (order.files?.length ?? 0) > 0).length;
+    const paidRevenueCents = paidOrders.reduce(
+      (sum, order) => sum + (order.paid_amount_cents ?? order.total_cents ?? 0),
+      0,
+    );
 
     return {
       total: orders.length,
+      paidCount: paidOrders.length,
+      paidRevenueCents,
       awaitingPayment,
       inProgress,
-      withFiles,
     };
   }, [orders]);
 
@@ -147,6 +191,11 @@ const AdminOrders = () => {
     const searchTerm = search.trim().toLowerCase();
 
     return orders.filter((order) => {
+      const paid = isOrderPaid(order);
+      const matchesPayment =
+        paymentFilter === "all" ||
+        (paymentFilter === "paid" && paid) ||
+        (paymentFilter === "pending" && !paid);
       const matchesStatus = status === "all" || order.status === status;
       const matchesType =
         type === "all" || order.order_type === type || (order.items?.some((item) => item.order_type === type) ?? false);
@@ -170,12 +219,13 @@ const AdminOrders = () => {
           .filter(Boolean)
           .some((value) => String(value).toLowerCase().includes(searchTerm));
 
-      return matchesStatus && matchesType && matchesSource && matchesFiles && matchesSearch;
+      return matchesPayment && matchesStatus && matchesType && matchesSource && matchesFiles && matchesSearch;
     });
-  }, [orders, search, status, type, source, fileState]);
+  }, [orders, paymentFilter, search, status, type, source, fileState]);
 
   const clearFilters = () => {
     setSearch("");
+    setPaymentFilter("all");
     handleStatusChange("all");
     setType("all");
     setSource("all");
@@ -245,37 +295,83 @@ const AdminOrders = () => {
         {/* Stats Metrics Cards */}
         <div className="grid shrink-0 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
           <AdminMetricCard
-            label="Todos os pedidos"
-            value={orderStats.total}
-            icon={FolderKanban}
-            tone="terracotta"
-            subtitle="Tudo que entrou no painel"
-            helpText="Conta todos os pedidos cadastrados, incluindo finalizados."
+            label="Pagos (InfinitePay)"
+            value={orderStats.paidCount}
+            icon={CheckCircle2}
+            tone="sage"
+            subtitle={orderStats.paidRevenueCents > 0 ? `Total confirmado: ${formatCentsToBrl(orderStats.paidRevenueCents)}` : "Confirmados via API"}
+            helpText="Pedidos com pagamento confirmado pela InfinitePay ou liberados no painel."
           />
           <AdminMetricCard
-            label="Falta pagamento"
+            label="Aguardando pagamento"
             value={orderStats.awaitingPayment}
             icon={Clock3}
             tone="amber"
-            subtitle="Ainda sem confirmação"
-            helpText="Pedidos que ainda não devem seguir para produção sem confirmar o pagamento."
+            subtitle="Pendentes na InfinitePay"
+            helpText="Checkouts iniciados no site que ainda não receberam confirmação de pagamento."
           />
           <AdminMetricCard
             label="Em andamento"
             value={orderStats.inProgress}
             icon={Layers}
-            tone="sage"
+            tone="terracotta"
             subtitle="Produção ou revisão"
-            helpText="Pedidos que já avançaram e ainda não foram finalizados."
+            helpText="Pedidos pagos que estão em produção ou aguardando aprovação da arte."
           />
           <AdminMetricCard
-            label="Com anexos"
-            value={orderStats.withFiles}
-            icon={FileCheck}
+            label="Todos os pedidos"
+            value={orderStats.total}
+            icon={FolderKanban}
             tone="neutral"
-            subtitle="Com imagem ou arquivo"
-            helpText="Pedidos que têm arquivos enviados pela cliente ou pelo painel."
+            subtitle="Histórico completo"
+            helpText="Conta todos os pedidos cadastrados, incluindo pendentes e finalizados."
           />
+        </div>
+
+        {/* Highlighted Payment Separation Bar (Paid vs Awaiting Payment) */}
+        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-[#8b4114]/10 bg-white p-2 shadow-2xs">
+          <span className="inline-flex items-center gap-1.5 px-2.5 text-xs font-semibold text-[#8b4114]">
+            <CreditCard className="h-3.5 w-3.5 text-[#76877e]" />
+            Pagamento InfinitePay:
+          </span>
+          <button
+            type="button"
+            onClick={() => setPaymentFilter("all")}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-xl px-3 font-sans text-xs font-medium transition-all ${
+              paymentFilter === "all"
+                ? "bg-[#8b4114] text-white shadow-2xs"
+                : "bg-[#f8f1e9] text-[#8b4114] hover:bg-[#f0dfd4]"
+            }`}
+          >
+            <span>Todos</span>
+            <span className="rounded-full bg-black/10 px-1.5 py-0.5 text-[10px] font-bold">{orderStats.total}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setPaymentFilter("paid")}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-xl px-3 font-sans text-xs font-medium transition-all ${
+              paymentFilter === "paid"
+                ? "bg-emerald-700 text-white shadow-2xs"
+                : "bg-emerald-50 text-emerald-900 border border-emerald-200 hover:bg-emerald-100"
+            }`}
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            <span>Pagos</span>
+            <span className="rounded-full bg-black/10 px-1.5 py-0.5 text-[10px] font-bold">{orderStats.paidCount}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setPaymentFilter("pending")}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-xl px-3 font-sans text-xs font-medium transition-all ${
+              paymentFilter === "pending"
+                ? "bg-amber-600 text-white shadow-2xs"
+                : "bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100"
+            }`}
+          >
+            <Clock3 className="h-3.5 w-3.5" />
+            <span>Aguardando pagamento</span>
+            <span className="rounded-full bg-black/10 px-1.5 py-0.5 text-[10px] font-bold">{orderStats.awaitingPayment}</span>
+          </button>
         </div>
 
         {/* Status Segmented Tabs Bar (Shopify style) */}
@@ -355,8 +451,10 @@ const AdminOrders = () => {
           onClose={() => setSelectedOrder(null)}
           onStatusChange={(code, nextStatus) => updateStatus.mutate({ code, nextStatus })}
           onDeleteOrder={(code) => deleteOrder.mutate(code)}
+          onVerifyPayment={(code) => verifyPayment.mutate(code)}
           isUpdatingStatus={updateStatus.isPending}
           isDeletingOrder={deleteOrder.isPending}
+          isVerifyingPayment={verifyPayment.isPending}
         />
       </div>
     </section>

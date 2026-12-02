@@ -75,6 +75,7 @@ export type AdminOrderStatus =
 
 export type AdminOrderType = "familinha" | "maker" | "galeria" | "outros";
 export type AdminOrderSource = "manual" | "cart" | "maker";
+export type AdminPaymentStatus = "pending" | "paid" | "failed" | "expired";
 
 export type AdminOrderRow = {
   id: string;
@@ -87,6 +88,18 @@ export type AdminOrderRow = {
   order_type: AdminOrderType;
   source: AdminOrderSource;
   expires_at: string | null;
+  payment_provider?: string | null;
+  payment_status?: AdminPaymentStatus | null;
+  total_cents?: number | null;
+  paid_amount_cents?: number | null;
+  installments?: number | null;
+  capture_method?: string | null;
+  infinitepay_order_nsu?: string | null;
+  infinitepay_slug?: string | null;
+  infinitepay_transaction_nsu?: string | null;
+  checkout_url?: string | null;
+  receipt_url?: string | null;
+  paid_at?: string | null;
   created_at: string;
   updated_at: string;
   customer_name: string;
@@ -180,6 +193,31 @@ export async function deleteAdminOrder(code: string) {
   }
 
   return response.json() as Promise<{ code: string }>;
+}
+
+export async function verifyAdminOrderPayment(code: string) {
+  const response = await fetch(`${apiBaseUrl}/api/admin/orders/${encodeURIComponent(code)}/verify-payment`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({}),
+  });
+
+  if (!response.ok) {
+    throw new Error(await readApiError(response));
+  }
+
+  return response.json() as Promise<{
+    code: string;
+    paid: boolean;
+    status: AdminOrderStatus;
+    paymentStatus: AdminPaymentStatus | null;
+    captureMethod: string | null;
+    installments: number | null;
+    paidAmountCents: number | null;
+    receiptUrl: string | null;
+    paidAt: string | null;
+  }>;
 }
 
 export function adminOrderFileUrl(fileId: string) {

@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Check,
+  CheckCircle2,
   ChevronRight,
+  Clock3,
   Copy,
+  CreditCard,
   Download,
   ExternalLink,
   FileText,
@@ -10,6 +13,8 @@ import {
   MessageCircle,
   Palette,
   Phone,
+  Receipt,
+  RefreshCw,
   Ruler,
   Sparkles,
   Trash2,
@@ -30,6 +35,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { adminOrderFileUrl, type AdminOrderRow, type AdminOrderStatus } from "@/lib/admin-api";
+import { formatCaptureMethod, formatCentsToBrl } from "@/lib/price";
 
 type AdminOrderDrawerProps = {
   order: AdminOrderRow | null;
@@ -37,8 +43,10 @@ type AdminOrderDrawerProps = {
   onClose: () => void;
   onStatusChange?: (code: string, status: AdminOrderStatus) => void;
   onDeleteOrder?: (code: string) => void;
+  onVerifyPayment?: (code: string) => void;
   isUpdatingStatus?: boolean;
   isDeletingOrder?: boolean;
+  isVerifyingPayment?: boolean;
 };
 
 const statusPipeline: { id: AdminOrderStatus; label: string; step: number }[] = [
@@ -55,10 +63,13 @@ export function AdminOrderDrawer({
   onClose,
   onStatusChange,
   onDeleteOrder,
+  onVerifyPayment,
   isUpdatingStatus = false,
   isDeletingOrder = false,
+  isVerifyingPayment = false,
 }: AdminOrderDrawerProps) {
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedCheckoutLink, setCopiedCheckoutLink] = useState(false);
   const [selectedPreviewImage, setSelectedPreviewImage] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -80,8 +91,9 @@ export function AdminOrderDrawer({
     copyTimerRef.current = setTimeout(() => setCopiedCode(false), 2000);
   };
 
-  const cleanPhone = order.customer_phone.replace(/\D/g, "");
-  const formattedPhone = cleanPhone.startsWith("55") ? cleanPhone : `55${cleanPhone}`;
+  const hasRealPhone = Boolean(order.customer_phone && !order.customer_phone.startsWith("pendente-"));
+  const cleanPhone = hasRealPhone ? order.customer_phone.replace(/\D/g, "") : "";
+  const formattedPhone = cleanPhone ? (cleanPhone.startsWith("55") ? cleanPhone : `55${cleanPhone}`) : "";
 
   // WhatsApp quick templates
   const whatsappTemplates = [
@@ -110,6 +122,16 @@ export function AdminOrderDrawer({
 
   const noteFields = parseOrderNotes(order.notes);
   const currentPipelineIndex = statusPipeline.findIndex((p) => p.id === order.status);
+  const isPaid = order.payment_status === "paid" || (order.status !== "awaiting_payment" && order.status !== "received");
+  const totalCents = order.paid_amount_cents ?? order.total_cents ?? 0;
+  const captureMethodLabel = formatCaptureMethod(order.capture_method, order.installments);
+
+  const copyCheckoutUrl = () => {
+    if (!order.checkout_url) return;
+    navigator.clipboard.writeText(order.checkout_url);
+    setCopiedCheckoutLink(true);
+    setTimeout(() => setCopiedCheckoutLink(false), 2000);
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-[#1f1713]/60 backdrop-blur-xs transition-opacity animate-in fade-in duration-200">
@@ -199,6 +221,108 @@ export function AdminOrderDrawer({
             )}
           </div>
 
+          {/* InfinitePay Payment Card */}
+          <div
+            className={`rounded-2xl border p-5 shadow-2xs space-y-3 ${
+              isPaid
+                ? "border-emerald-200 bg-emerald-50/55"
+                : "border-amber-200 bg-amber-50/60"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                {isPaid ? (
+                  <CheckCircle2 className="h-4 w-4 text-emerald-700" />
+                ) : (
+                  <Clock3 className="h-4 w-4 text-amber-700" />
+                )}
+                <p className="font-sans text-[11px] font-semibold uppercase tracking-[0.12em] text-[#8b4114]">
+                  Pagamento InfinitePay
+                </p>
+              </div>
+              <span
+                className={`rounded-full px-2.5 py-0.5 font-sans text-[11px] font-semibold ${
+                  isPaid
+                    ? "bg-emerald-100 text-emerald-900"
+                    : "bg-amber-100 text-amber-900"
+                }`}
+              >
+                {isPaid ? "Pago" : "Aguardando pagamento"}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-3">
+              <div className="rounded-xl bg-white/90 px-3 py-2 border border-[#8b4114]/10">
+                <span className="block text-[10px] uppercase tracking-wider text-[#76877e]">Valor</span>
+                <span className="mt-0.5 block font-semibold text-[#8b4114]">
+                  {totalCents > 0 ? formatCentsToBrl(totalCents) : "—"}
+                </span>
+              </div>
+              <div className="rounded-xl bg-white/90 px-3 py-2 border border-[#8b4114]/10">
+                <span className="block text-[10px] uppercase tracking-wider text-[#76877e]">Método</span>
+                <span className="mt-0.5 block font-medium text-[#8b4114]">
+                  {captureMethodLabel || (isPaid ? "Confirmado" : "Pix / Cartão")}
+                </span>
+              </div>
+              <div className="col-span-2 sm:col-span-1 rounded-xl bg-white/90 px-3 py-2 border border-[#8b4114]/10">
+                <span className="block text-[10px] uppercase tracking-wider text-[#76877e]">NSU / Ref</span>
+                <span className="mt-0.5 block truncate font-mono text-[11px] text-[#8b4114]" title={order.infinitepay_transaction_nsu || order.infinitepay_order_nsu || order.code}>
+                  {order.infinitepay_transaction_nsu || order.infinitepay_order_nsu || order.code}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {!isPaid && onVerifyPayment && (
+                <button
+                  type="button"
+                  disabled={isVerifyingPayment}
+                  onClick={() => onVerifyPayment(order.code)}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#8b4114] px-3 font-sans text-xs font-medium text-white transition-colors hover:bg-[#72340e] disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isVerifyingPayment ? "animate-spin" : ""}`} />
+                  <span>{isVerifyingPayment ? "Consultando..." : "Verificar na InfinitePay"}</span>
+                </button>
+              )}
+
+              {!isPaid && order.checkout_url && (
+                <>
+                  <a
+                    href={order.checkout_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#8b4114]/20 bg-white px-3 font-sans text-xs font-medium text-[#8b4114] hover:bg-[#f8f1e9]"
+                  >
+                    <CreditCard className="h-3.5 w-3.5" />
+                    <span>Abrir link</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={copyCheckoutUrl}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#8b4114]/20 bg-white px-3 font-sans text-xs font-medium text-[#8b4114] hover:bg-[#f8f1e9]"
+                  >
+                    {copiedCheckoutLink ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
+                    <span>{copiedCheckoutLink ? "Link copiado!" : "Copiar link"}</span>
+                  </button>
+                </>
+              )}
+
+              {isPaid && order.receipt_url && (
+                <a
+                  href={order.receipt_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 font-sans text-xs font-medium text-white hover:bg-emerald-800"
+                >
+                  <Receipt className="h-3.5 w-3.5" />
+                  <span>Ver comprovante InfinitePay</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+            </div>
+          </div>
+
           {/* Customer Dossier & Contact */}
           <div className="rounded-2xl border border-[#8b4114]/10 bg-white p-5 shadow-2xs space-y-4">
             <div className="flex items-center justify-between">
@@ -211,13 +335,20 @@ export function AdminOrderDrawer({
                     {order.customer_name}
                   </h3>
                   <div className="flex items-center gap-3 text-xs font-light text-[#76877e]">
-                    <a
-                      href={`tel:${order.customer_phone}`}
-                      className="inline-flex items-center gap-1 hover:text-[#8b4114]"
-                    >
-                      <Phone className="h-3 w-3" />
-                      <span>{order.customer_phone}</span>
-                    </a>
+                    {hasRealPhone ? (
+                      <a
+                        href={`tel:${order.customer_phone}`}
+                        className="inline-flex items-center gap-1 hover:text-[#8b4114]"
+                      >
+                        <Phone className="h-3 w-3" />
+                        <span>{order.customer_phone}</span>
+                      </a>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-[#76877e]/80">
+                        <Phone className="h-3 w-3" />
+                        <span>Contato via InfinitePay</span>
+                      </span>
+                    )}
                     {order.customer_email && (
                       <a
                         href={`mailto:${order.customer_email}`}
@@ -231,36 +362,40 @@ export function AdminOrderDrawer({
                 </div>
               </div>
 
-              <a
-                href={`https://wa.me/${formattedPhone}`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 font-sans text-xs font-medium text-white shadow-xs transition-colors hover:bg-emerald-700"
-              >
-                <MessageCircle className="h-4 w-4" />
-                <span>WhatsApp</span>
-              </a>
+              {hasRealPhone && (
+                <a
+                  href={`https://wa.me/${formattedPhone}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 font-sans text-xs font-medium text-white shadow-xs transition-colors hover:bg-emerald-700"
+                >
+                  <MessageCircle className="h-4 w-4" />
+                  <span>WhatsApp</span>
+                </a>
+              )}
             </div>
 
             {/* 1-Click WhatsApp Quick Messages */}
-            <div>
-              <p className="mb-2 font-sans text-[11px] font-semibold uppercase tracking-[0.12em] text-[#76877e]">
-                Modelos de Mensagem Rápida no WhatsApp
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                {whatsappTemplates.map((tmpl) => (
-                  <button
-                    key={tmpl.label}
-                    type="button"
-                    onClick={() => openWhatsAppTemplate(tmpl.msg)}
-                    className="flex items-center justify-between rounded-xl border border-[#8b4114]/10 bg-[#fffaf5] p-2.5 text-left transition-colors hover:bg-[#f0dfd4]/50"
-                  >
-                    <span className="font-sans text-xs font-medium text-[#8b4114]">{tmpl.label}</span>
-                    <ExternalLink className="h-3 w-3 text-[#76877e]" />
-                  </button>
-                ))}
+            {hasRealPhone && (
+              <div>
+                <p className="mb-2 font-sans text-[11px] font-semibold uppercase tracking-[0.12em] text-[#76877e]">
+                  Modelos de Mensagem Rápida no WhatsApp
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  {whatsappTemplates.map((tmpl) => (
+                    <button
+                      key={tmpl.label}
+                      type="button"
+                      onClick={() => openWhatsAppTemplate(tmpl.msg)}
+                      className="flex items-center justify-between rounded-xl border border-[#8b4114]/10 bg-[#fffaf5] p-2.5 text-left transition-colors hover:bg-[#f0dfd4]/50"
+                    >
+                      <span className="font-sans text-xs font-medium text-[#8b4114]">{tmpl.label}</span>
+                      <ExternalLink className="h-3 w-3 text-[#76877e]" />
+                    </button>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
           {/* Project Items & Customization Details */}
@@ -458,7 +593,7 @@ export function AdminOrderDrawer({
                 </SelectTrigger>
                 <SelectContent className="z-[80] rounded-xl border-[#8b4114]/15 bg-white p-1 shadow-xl">
                   {adminStatuses.map((st) => (
-                    <SelectItem key={st.id} value={st.id} className="rounded-lg text-xs">
+                    <SelectItem key={st.value} value={st.value} className="rounded-lg text-xs">
                       {st.label}
                     </SelectItem>
                   ))}
