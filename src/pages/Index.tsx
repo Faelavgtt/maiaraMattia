@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -20,37 +20,63 @@ import { OrderSection } from "@/components/landing/OrderSection";
 import { OtherProjectsSection } from "@/components/landing/OtherProjectsSection";
 import { ServicesSection } from "@/components/landing/ServicesSection";
 import { WorkShowcaseSection } from "@/components/landing/WorkShowcaseSection";
-import { createOrder, uploadOrderFile } from "@/lib/api";
+import { createOrder, getCheckoutConfig, uploadOrderFile, type MakerSizeOption } from "@/lib/api";
+import { saveTrackedOrder } from "@/lib/saved-orders";
 import { buildWhatsappUrl } from "@/lib/whatsapp";
 
 type PendingMakerOrder = {
-  customerName: string;
-  phone: string;
-  email: string;
   productTitle: string;
+  makerSize: MakerSizeOption;
   makerSizeLabel: string;
+  priceLabel: string;
   colors: string;
   notes: string;
   imageUrl: string;
   file: File | null;
 };
 
+const defaultMakerPrices = {
+  small: "R$ 90,00",
+  medium: "R$ 130,00",
+  large: "R$ 180,00",
+};
+
 const Index = () => {
   const [backgroundColor, setBackgroundColor] = useState("#ddb8a6");
   const [outlineColor, setOutlineColor] = useState("#8b4114");
   const [orientation, setOrientation] = useState<"portrait" | "landscape">("portrait");
-  const [size, setSize] = useState<"small" | "medium" | "large">("small");
+  const [size, setSize] = useState<MakerSizeOption>("small");
+  const [makerPrices, setMakerPrices] = useState(defaultMakerPrices);
   const [title, setTitle] = useState("CAVEIRINHA");
   const [subtitle, setSubtitle] = useState("Maria Flor Moretto, 3 anos");
   const [designerNotes, setDesignerNotes] = useState("");
   const [selectedExample, setSelectedExample] = useState("caveirinha");
   const [uploadFileName, setUploadFileName] = useState("");
   const [makerUploadFile, setMakerUploadFile] = useState<File | null>(null);
-  const [makerWhatsappUrl, setMakerWhatsappUrl] = useState("");
+  const [makerCheckoutUrl, setMakerCheckoutUrl] = useState("");
   const [pendingMakerOrder, setPendingMakerOrder] = useState<PendingMakerOrder | null>(null);
   const [isConfirmOpen, setIsConfirmOpen] = useState(false);
   const [isSubmittingMaker, setIsSubmittingMaker] = useState(false);
   const [makerError, setMakerError] = useState("");
+
+  useEffect(() => {
+    let mounted = true;
+    getCheckoutConfig()
+      .then((config) => {
+        if (!mounted) return;
+        setMakerPrices({
+          small: config.makerPrices.small.formatted,
+          medium: config.makerPrices.medium.formatted,
+          large: config.makerPrices.large.formatted,
+        });
+      })
+      .catch(() => {
+        // Fallback to default prices if config endpoint is unreachable
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const submitOrder = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -83,10 +109,6 @@ const Index = () => {
 
   const submitMakerOrder = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    const customerName = String(data.get("customerName") ?? "");
-    const phone = String(data.get("phone") ?? "");
-    const email = String(data.get("email") ?? "");
     const selectedBackground = backgroundColor;
     const selectedOutline = outlineColor;
     const makerSizeLabel = size === "small" ? "Pequeno - A4 digital" : size === "medium" ? "Médio - A3 digital" : "Grande - alta resolução";
@@ -96,17 +118,16 @@ const Index = () => {
       `Orientação: ${orientation === "portrait" ? "Retrato" : "Paisagem"}`,
       `Fundo: ${selectedBackground}`,
       `Traco: ${selectedOutline}`,
-      `Arquivo enviado: ${uploadFileName || "cliente enviará pelo WhatsApp"}`,
+      `Arquivo enviado: ${uploadFileName || "cliente enviará depois"}`,
       `Observações da designer: ${designerNotes || "sem observações"}`,
     ].join("\n");
 
     setMakerError("");
     setPendingMakerOrder({
-      customerName,
-      phone,
-      email,
       productTitle,
+      makerSize: size,
       makerSizeLabel,
+      priceLabel: makerPrices[size],
       colors: `Fundo ${selectedBackground}, traço ${selectedOutline}`,
       notes,
       imageUrl: `/image/desenhos/${selectedExample === "menino" ? "oMenino.svg" : "caveirinha.svg"}`,
@@ -123,11 +144,9 @@ const Index = () => {
 
     try {
       const result = await createOrder({
-        customerName: pendingMakerOrder.customerName,
-        phone: pendingMakerOrder.phone,
-        email: pendingMakerOrder.email,
         orderType: "maker",
         source: "maker",
+        makerSize: pendingMakerOrder.makerSize,
         product: pendingMakerOrder.productTitle,
         size: pendingMakerOrder.makerSizeLabel,
         colors: pendingMakerOrder.colors,
@@ -137,6 +156,7 @@ const Index = () => {
             title: pendingMakerOrder.productTitle,
             category: "Maker",
             orderType: "maker",
+            price: pendingMakerOrder.priceLabel,
             dimensions: pendingMakerOrder.makerSizeLabel,
             quantity: 1,
             notes: pendingMakerOrder.notes,
@@ -149,16 +169,26 @@ const Index = () => {
         await uploadOrderFile(result.uploadUrl, pendingMakerOrder.file);
       }
 
-      const nextWhatsappUrl = result.whatsappUrl ?? "";
-      setMakerWhatsappUrl(nextWhatsappUrl);
+      saveTrackedOrder({
+        code: result.code,
+        token: result.token,
+        statusUrl: result.statusUrl,
+        product: pendingMakerOrder.productTitle,
+        totalCents: result.totalCents,
+        status: "awaiting_payment",
+        createdAt: new Date().toISOString(),
+      });
+
+      const nextCheckoutUrl = result.checkoutUrl ?? "";
+      setMakerCheckoutUrl(nextCheckoutUrl);
       setIsConfirmOpen(false);
       setPendingMakerOrder(null);
 
-      if (nextWhatsappUrl) {
-        window.location.href = nextWhatsappUrl;
+      if (nextCheckoutUrl) {
+        window.location.href = nextCheckoutUrl;
       }
     } catch (error) {
-      setMakerError(error instanceof Error ? error.message : "Não foi possível criar o pedido.");
+      setMakerError(error instanceof Error ? error.message : "Não foi possível iniciar o pagamento.");
     } finally {
       setIsSubmittingMaker(false);
     }
@@ -178,6 +208,7 @@ const Index = () => {
         outlineColor={outlineColor}
         orientation={orientation}
         size={size}
+        sizePrices={makerPrices}
         title={title}
         subtitle={subtitle}
         designerNotes={designerNotes}
@@ -201,17 +232,17 @@ const Index = () => {
         <AlertDialogContent className="border-[#ddb8a6] bg-white text-[#8b4114]">
           <AlertDialogHeader>
             <AlertDialogTitle className="font-sans text-2xl font-light text-[#8b4114]">
-              Confirmar pedido Maker?
+              Confirmar compra?
             </AlertDialogTitle>
             <AlertDialogDescription className="font-sans text-sm font-light leading-6 text-[#8b4114]/75">
-              Ao confirmar, o pedido será criado no painel como Maker e ficará aguardando pagamento. A foto enviada ficará anexada ao pedido, e você será redirecionada para o WhatsApp da Maiara para finalizar.
+              Ao confirmar, o desenho enviado será anexado ao seu pedido e você será redirecionada para o pagamento seguro (Pix ou cartão). Assim que o pagamento for aprovado, o pedido entra automaticamente no ateliê.
             </AlertDialogDescription>
           </AlertDialogHeader>
           {pendingMakerOrder && (
             <div className="rounded-lg border border-[#ddb8a6]/80 bg-[#f0dfd4]/45 p-4 font-sans text-sm font-light text-[#8b4114]">
-              <p><strong className="font-medium">Cliente:</strong> {pendingMakerOrder.customerName}</p>
               <p><strong className="font-medium">Projeto:</strong> {pendingMakerOrder.productTitle}</p>
               <p><strong className="font-medium">Tamanho:</strong> {pendingMakerOrder.makerSizeLabel}</p>
+              <p><strong className="font-medium">Valor:</strong> {pendingMakerOrder.priceLabel}</p>
               <p><strong className="font-medium">Arquivo:</strong> {pendingMakerOrder.file?.name ?? "sem arquivo anexado"}</p>
             </div>
           )}
@@ -228,14 +259,14 @@ const Index = () => {
               }}
               className="bg-[#8b4114] text-white hover:bg-[#8b4114]/90"
             >
-              {isSubmittingMaker ? "Enviando..." : "Confirmar pedido"}
+              {isSubmittingMaker ? "Redirecionando..." : "Comprar"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-      {makerWhatsappUrl && (
-        <a href={makerWhatsappUrl} className="sr-only">
-          Abrir WhatsApp do pedido Maker
+      {makerCheckoutUrl && (
+        <a href={makerCheckoutUrl} className="sr-only">
+          Abrir pagamento do pedido Maker
         </a>
       )}
       <FeedbacksSection />

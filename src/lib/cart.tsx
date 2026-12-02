@@ -1,6 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { createOrder } from "@/lib/api";
 import type { OrderType } from "@/lib/api";
+import { formatCentsToBrl, parsePriceToCents } from "@/lib/price";
+import { saveTrackedOrder } from "@/lib/saved-orders";
 
 export type CartItemInput = {
   productId?: string;
@@ -19,23 +21,33 @@ export type CartItem = CartItemInput & {
 };
 
 type CheckoutInput = {
-  customerName: string;
-  phone: string;
+  customerName?: string;
+  phone?: string;
   email?: string;
   notes?: string;
+};
+
+type CartCheckoutResult = {
+  code: string;
+  statusUrl: string;
+  checkoutUrl: string;
+  totalCents: number;
+  whatsappUrl: string | null;
 };
 
 type CartContextValue = {
   items: CartItem[];
   isOpen: boolean;
   itemCount: number;
+  totalCents: number;
+  totalFormatted: string;
   openCart: () => void;
   closeCart: () => void;
   addItem: (item: CartItemInput) => void;
   removeItem: (id: string) => void;
   updateQuantity: (id: string, quantity: number) => void;
   clearCart: () => void;
-  checkout: (input: CheckoutInput) => Promise<{ code: string; whatsappUrl: string | null }>;
+  checkout: (input: CheckoutInput) => Promise<CartCheckoutResult>;
 };
 
 const cartStorageKey = "maiara-cart";
@@ -95,15 +107,45 @@ export function CartProvider({ children }: { children: ReactNode }) {
       })),
     });
 
+    const summaryTitle =
+      items.length === 1
+        ? items[0].quantity > 1
+          ? `${items[0].quantity}x ${items[0].title}`
+          : items[0].title
+        : `${items.length} itens`;
+
+    saveTrackedOrder({
+      code: response.code,
+      token: response.token,
+      statusUrl: response.statusUrl,
+      product: summaryTitle,
+      totalCents: response.totalCents,
+      status: "awaiting_payment",
+      createdAt: new Date().toISOString(),
+    });
+
     clearCart();
-    return { code: response.code, whatsappUrl: response.whatsappUrl };
+    return {
+      code: response.code,
+      statusUrl: response.statusUrl,
+      checkoutUrl: response.checkoutUrl,
+      totalCents: response.totalCents,
+      whatsappUrl: response.whatsappUrl,
+    };
   }, [clearCart, items]);
+
+  const totalCents = useMemo(
+    () => items.reduce((total, item) => total + parsePriceToCents(item.price) * item.quantity, 0),
+    [items],
+  );
 
   const value = useMemo<CartContextValue>(
     () => ({
       items,
       isOpen,
       itemCount: items.reduce((total, item) => total + item.quantity, 0),
+      totalCents,
+      totalFormatted: formatCentsToBrl(totalCents),
       openCart: () => setIsOpen(true),
       closeCart: () => setIsOpen(false),
       addItem,
@@ -112,7 +154,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
       clearCart,
       checkout,
     }),
-    [addItem, checkout, clearCart, isOpen, items, removeItem, updateQuantity],
+    [addItem, checkout, clearCart, isOpen, items, removeItem, totalCents, updateQuantity],
   );
 
   return <CartContext.Provider value={value}>{children}</CartContext.Provider>;

@@ -1,6 +1,6 @@
 import { ChangeEvent, FormEvent, ReactNode, useState } from "react";
 import { motion } from "framer-motion";
-import { ArrowRight, Check, Paintbrush, Send, Upload, WandSparkles } from "lucide-react";
+import { Check, Paintbrush, Send, ShoppingBag, Upload, WandSparkles } from "lucide-react";
 
 const backgroundOptions = [
   { name: "Branco", value: "#ffffff" },
@@ -76,6 +76,7 @@ type MakerSectionProps = {
   outlineColor: string;
   orientation: "portrait" | "landscape";
   size: "small" | "medium" | "large";
+  sizePrices: { small: string; medium: string; large: string };
   title: string;
   subtitle: string;
   designerNotes: string;
@@ -98,6 +99,7 @@ export function MakerSection({
   outlineColor,
   orientation,
   size,
+  sizePrices,
   title,
   subtitle,
   designerNotes,
@@ -275,41 +277,6 @@ export function MakerSection({
             className="rounded-xl border border-white/35 bg-white p-3.5 shadow-[0_18px_48px_rgba(0,0,0,0.10)] sm:p-4 md:p-5"
           >
             <div className="grid gap-x-5 gap-y-0 lg:grid-cols-2 2xl:grid-cols-3">
-            <ConfigBlock title="Contato" className="lg:col-span-2 2xl:col-span-3">
-              <div className="grid gap-3 sm:grid-cols-3">
-                <input
-                  name="customerName"
-                  required
-                  minLength={2}
-                  maxLength={80}
-                  autoComplete="name"
-                  className="h-11 min-h-[44px] sm:h-10 w-full rounded-full border border-[#ddb8a6] px-4 font-sans text-base sm:text-sm font-light outline-none placeholder:text-[#8b4114]/45 focus:border-[#8b4114]"
-                  placeholder="Seu nome"
-                />
-                <input
-                  name="phone"
-                  type="tel"
-                  required
-                  minLength={10}
-                  maxLength={20}
-                  inputMode="tel"
-                  autoComplete="tel"
-                  pattern="[0-9()+\-\s]{10,20}"
-                  title="Informe um WhatsApp com DDD."
-                  className="h-11 min-h-[44px] sm:h-10 w-full rounded-full border border-[#ddb8a6] px-4 font-sans text-base sm:text-sm font-light outline-none placeholder:text-[#8b4114]/45 focus:border-[#8b4114]"
-                  placeholder="WhatsApp"
-                />
-                <input
-                  name="email"
-                  type="email"
-                  maxLength={120}
-                  autoComplete="email"
-                  className="h-11 min-h-[44px] sm:h-10 w-full rounded-full border border-[#ddb8a6] px-4 font-sans text-base sm:text-sm font-light outline-none placeholder:text-[#8b4114]/45 focus:border-[#8b4114]"
-                  placeholder="E-mail opcional"
-                />
-              </div>
-            </ConfigBlock>
-
             <ConfigBlock title="Cor do fundo">
               <div className="flex flex-wrap gap-1.5 sm:gap-2">
                 {backgroundOptions.map((option) => (
@@ -352,9 +319,9 @@ export function MakerSection({
 
             <ConfigBlock title="Tamanho">
               <div className="grid gap-2 sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3">
-                <RadioLine active={size === "small"} onClick={() => onSizeChange("small")} label="Pequeno" detail="A4 digital" />
-                <RadioLine active={size === "medium"} onClick={() => onSizeChange("medium")} label="Médio" detail="A3 digital" />
-                <RadioLine active={size === "large"} onClick={() => onSizeChange("large")} label="Grande" detail="Alta resolução" />
+                <RadioLine active={size === "small"} onClick={() => onSizeChange("small")} label="Pequeno" detail={`A4 digital • ${sizePrices.small}`} />
+                <RadioLine active={size === "medium"} onClick={() => onSizeChange("medium")} label="Médio" detail={`A3 digital • ${sizePrices.medium}`} />
+                <RadioLine active={size === "large"} onClick={() => onSizeChange("large")} label="Grande" detail={`Alta resolução • ${sizePrices.large}`} />
               </div>
             </ConfigBlock>
 
@@ -407,13 +374,16 @@ export function MakerSection({
               </div>
             </ConfigBlock>
 
-            <div className="z-10 flex justify-end pt-3 lg:col-span-2 2xl:col-span-3">
+            <div className="z-10 flex flex-col items-end gap-1.5 pt-3 sm:flex-row sm:items-center sm:justify-between lg:col-span-2 2xl:col-span-3">
+              <p className="font-sans text-[11px] font-light text-[#8b4114]/70">
+                Pix ou cartão • Valor selecionado: <strong className="font-medium text-[#8b4114]">{sizePrices[size]}</strong>
+              </p>
               <button
                 type="submit"
-                className="inline-flex h-11 min-h-[44px] sm:h-10 w-full sm:w-auto items-center justify-center gap-2 rounded-full bg-[#8b4114] px-5 font-sans text-sm sm:text-xs font-medium text-white shadow-[0_10px_20px_rgba(0,0,0,0.12)] transition-transform hover:-translate-y-0.5 active:translate-y-0"
+                className="inline-flex h-11 min-h-[44px] sm:h-10 w-full sm:w-auto items-center justify-center gap-2 rounded-full bg-[#8b4114] px-6 font-sans text-sm sm:text-xs font-medium text-white shadow-[0_10px_20px_rgba(0,0,0,0.12)] transition-transform hover:-translate-y-0.5 active:translate-y-0"
               >
-                Enviar pedido
-                <Send className="h-4 w-4" />
+                <ShoppingBag className="h-4 w-4" />
+                Comprar
               </button>
             </div>
             </div>

@@ -7,3 +7,12 @@ WHATSAPP_NUMBER="5567999999999"
 ADMIN_OWNER_USERNAME="admin"
 ADMIN_OWNER_EMAIL="admin@exemplo.com"
 ADMIN_OWNER_PASSWORD="sua-senha-segura-aqui"
+
+# InfinitePay Checkout Integrado
+INFINITEPAY_HANDLE="sua-infinitetag-sem-cifrao"
+INFINITEPAY_API_KEY="inchk_sua_api_key_opcional"
+INFINITEPAY_API_BASE_URL="https://api.checkout.infinitepay.io"
+APP_PUBLIC_URL="http://127.0.0.1:8787"
+MAKER_PRICE_SMALL_CENTS="9000"
+MAKER_PRICE_MEDIUM_CENTS="13000"
+MAKER_PRICE_LARGE_CENTS="18000"

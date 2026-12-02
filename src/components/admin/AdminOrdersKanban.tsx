@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { adminOrderFileUrl, type AdminOrderRow, type AdminOrderStatus } from "@/lib/admin-api";
+import { formatCaptureMethod, formatCentsToBrl } from "@/lib/price";
 
 type AdminOrdersKanbanProps = {
   orders: AdminOrderRow[];
@@ -126,8 +127,9 @@ export function AdminOrdersKanban({
                 </div>
               ) : (
                 columnOrders.map((order) => {
-                  const cleanPhone = order.customer_phone.replace(/\D/g, "");
-                  const formattedPhone = cleanPhone.startsWith("55") ? cleanPhone : `55${cleanPhone}`;
+                  const hasRealPhone = Boolean(order.customer_phone && !order.customer_phone.startsWith("pendente-"));
+                  const cleanPhone = hasRealPhone ? order.customer_phone.replace(/\D/g, "") : "";
+                  const formattedPhone = cleanPhone ? (cleanPhone.startsWith("55") ? cleanPhone : `55${cleanPhone}`) : "";
                   const originalFile = order.files?.find((f) => f.kind === "original") ?? order.files?.[0];
                   const fileUrl = originalFile ? adminOrderFileUrl(originalFile.id) : null;
                   const isImage = originalFile?.content_type.startsWith("image/");
@@ -159,16 +161,18 @@ export function AdminOrdersKanban({
                           </button>
                         </div>
 
-                        <a
-                          href={`https://wa.me/${formattedPhone}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          className="flex h-6 w-6 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 transition-colors hover:bg-emerald-600 hover:text-white"
-                          title="Abrir conversa no WhatsApp"
-                        >
-                          <MessageCircle className="h-3.5 w-3.5" />
-                        </a>
+                        {hasRealPhone && (
+                          <a
+                            href={`https://wa.me/${formattedPhone}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="flex h-6 w-6 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 transition-colors hover:bg-emerald-600 hover:text-white"
+                            title="Abrir conversa no WhatsApp"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                          </a>
+                        )}
                       </div>
 
                       {/* Customer Info */}
@@ -177,7 +181,7 @@ export function AdminOrdersKanban({
                           {order.customer_name}
                         </h4>
                         <p className="truncate text-[11px] font-light text-[#76877e]">
-                          {order.customer_phone}
+                          {hasRealPhone ? order.customer_phone : "Via InfinitePay"}
                         </p>
                       </div>
 
@@ -186,10 +190,22 @@ export function AdminOrdersKanban({
                         <p className="truncate font-medium text-[#8b4114]">
                           {order.product || "Arte personalizada"}
                         </p>
-                        <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-[#76877e]">
-                          {order.size && <span>• {order.size}</span>}
-                          {order.colors && <span>• {order.colors}</span>}
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[10px] text-[#76877e]">
+                          <div className="flex flex-wrap gap-1">
+                            {order.size && <span>• {order.size}</span>}
+                            {order.colors && <span>• {order.colors}</span>}
+                          </div>
+                          {(order.paid_amount_cents ?? order.total_cents ?? 0) > 0 && (
+                            <span className="font-semibold text-[#8b4114]">
+                              {formatCentsToBrl(order.paid_amount_cents ?? order.total_cents ?? 0)}
+                            </span>
+                          )}
                         </div>
+                        {order.capture_method && (
+                          <p className="mt-1 text-[10px] font-medium text-emerald-700">
+                            InfinitePay • {formatCaptureMethod(order.capture_method, order.installments)}
+                          </p>
+                        )}
                       </div>
 
                       {/* Image Thumbnail if any */}

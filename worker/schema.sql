@@ -48,6 +48,18 @@ CREATE TABLE IF NOT EXISTS orders (
   order_type TEXT NOT NULL DEFAULT 'outros' CHECK (order_type IN ('familinha', 'maker', 'galeria', 'outros')),
   source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'cart', 'maker')),
   expires_at TEXT,
+  payment_provider TEXT NOT NULL DEFAULT 'infinitepay',
+  payment_status TEXT NOT NULL DEFAULT 'pending',
+  total_cents INTEGER NOT NULL DEFAULT 0,
+  paid_amount_cents INTEGER,
+  installments INTEGER,
+  capture_method TEXT,
+  infinitepay_order_nsu TEXT,
+  infinitepay_slug TEXT,
+  infinitepay_transaction_nsu TEXT,
+  checkout_url TEXT,
+  receipt_url TEXT,
+  paid_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY (customer_id) REFERENCES customers(id)
@@ -57,6 +69,8 @@ CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders (status);
 CREATE INDEX IF NOT EXISTS idx_orders_type ON orders (order_type, status);
 CREATE INDEX IF NOT EXISTS idx_orders_expires_at ON orders (expires_at);
+CREATE INDEX IF NOT EXISTS idx_orders_infinitepay_nsu ON orders (infinitepay_order_nsu);
+CREATE INDEX IF NOT EXISTS idx_orders_payment_status ON orders (payment_status);
 
 CREATE TABLE IF NOT EXISTS order_items (
   id TEXT PRIMARY KEY,

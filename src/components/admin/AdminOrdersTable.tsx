@@ -34,6 +34,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { adminOrderFileUrl, type AdminOrderRow, type AdminOrderStatus } from "@/lib/admin-api";
+import { formatCaptureMethod, formatCentsToBrl } from "@/lib/price";
 
 type AdminOrdersTableProps = {
   orders: AdminOrderRow[];
@@ -113,16 +114,20 @@ export function AdminOrdersTable({
               .join("")
               .toUpperCase() || "C";
 
-          const cleanPhone = order.customer_phone.replace(/\D/g, "");
-          const formattedPhone = cleanPhone.startsWith("55") ? cleanPhone : `55${cleanPhone}`;
+          const hasRealPhone = Boolean(order.customer_phone && !order.customer_phone.startsWith("pendente-"));
+          const cleanPhone = hasRealPhone ? order.customer_phone.replace(/\D/g, "") : "";
+          const formattedPhone = cleanPhone ? (cleanPhone.startsWith("55") ? cleanPhone : `55${cleanPhone}`) : "";
+          const isPaid = order.payment_status === "paid" || (order.status !== "awaiting_payment" && order.status !== "received");
+          const totalCents = order.paid_amount_cents ?? order.total_cents ?? 0;
+          const methodLabel = formatCaptureMethod(order.capture_method, order.installments);
 
           return (
             <article
               key={order.id}
               onClick={() => onSelectOrder?.(order)}
-              className={`group overflow-hidden rounded-2xl border border-[#8b4114]/10 bg-white p-4 sm:p-5 shadow-2xs transition-all duration-200 hover:border-[#8b4114]/30 hover:shadow-md ${
-                onSelectOrder ? "cursor-pointer" : ""
-              }`}
+              className={`group overflow-hidden rounded-2xl border bg-white p-4 sm:p-5 shadow-2xs transition-all duration-200 hover:border-[#8b4114]/30 hover:shadow-md ${
+                isPaid ? "border-emerald-200/80" : "border-amber-200/80"
+              } ${onSelectOrder ? "cursor-pointer" : ""}`}
             >
               <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
                 {/* Left: Code, Date, Customer & Product Overview */}
@@ -168,6 +173,24 @@ export function AdminOrdersTable({
                         <CalendarClock className="h-3 w-3" />
                         <span>{formatRelativeDate(order.created_at)}</span>
                       </span>
+
+                      <span
+                        className={`rounded-md px-2 py-0.5 font-sans text-[10px] font-semibold ${
+                          isPaid
+                            ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                            : "bg-amber-50 text-amber-800 border border-amber-200"
+                        }`}
+                      >
+                        {isPaid
+                          ? `Pago${methodLabel ? ` • ${methodLabel}` : ""}`
+                          : "Aguardando InfinitePay"}
+                      </span>
+
+                      {totalCents > 0 && (
+                        <span className="font-sans text-xs font-semibold text-[#8b4114]">
+                          {formatCentsToBrl(totalCents)}
+                        </span>
+                      )}
                     </div>
 
                     {/* Customer Name & Phone */}
@@ -175,20 +198,24 @@ export function AdminOrdersTable({
                       <h4 className="font-sans text-sm font-medium text-[#8b4114]">
                         {order.customer_name}
                       </h4>
-                      <span className="text-xs text-[#76877e]">{order.customer_phone}</span>
+                      <span className="text-xs text-[#76877e]">
+                        {hasRealPhone ? order.customer_phone : "Dados preenchidos na InfinitePay"}
+                      </span>
 
                       {/* WhatsApp Pill */}
-                      <a
-                        href={`https://wa.me/${formattedPhone}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        onClick={(e) => e.stopPropagation()}
-                        className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-600 hover:text-white transition-colors"
-                        title="Abrir WhatsApp"
-                      >
-                        <MessageCircle className="h-3 w-3" />
-                        <span>WhatsApp</span>
-                      </a>
+                      {hasRealPhone && (
+                        <a
+                          href={`https://wa.me/${formattedPhone}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 font-sans text-[11px] font-medium text-emerald-700 hover:bg-emerald-600 hover:text-white transition-colors"
+                          title="Abrir WhatsApp"
+                        >
+                          <MessageCircle className="h-3 w-3" />
+                          <span>WhatsApp</span>
+                        </a>
+                      )}
                     </div>
 
                     {/* Product & Customization Tags */}
@@ -236,7 +263,7 @@ export function AdminOrdersTable({
                       </SelectTrigger>
                       <SelectContent className="z-[80] rounded-xl border-[#8b4114]/15 bg-white p-1 shadow-xl">
                         {adminStatuses.map((st) => (
-                          <SelectItem key={st.id} value={st.id} className="rounded-lg text-xs">
+                          <SelectItem key={st.value} value={st.value} className="rounded-lg text-xs">
                             {st.label}
                           </SelectItem>
                         ))}
